@@ -1,0 +1,6 @@
+.omc/
+__pycache__/
+*.pyc
+ke-spool.json
+.install_state.json
+.DS_Store
