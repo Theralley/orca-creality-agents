@@ -4,3 +4,4 @@ __pycache__/
 ke-spool.json
 .install_state.json
 .DS_Store
+vault/

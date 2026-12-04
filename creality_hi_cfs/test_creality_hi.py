@@ -162,6 +162,27 @@ def make_bundle(d, filaments=(("1", "1.29"),)):
 
 
 def offline(mod, orca):
+
+    print("hardening")
+    check(mod.temp_target(float("inf"), 300) is None and mod.temp_target(float("nan"), 300) is None,
+          "non-finite temperature refused")
+    check(mod.temp_target(999, 300) == 300 and mod.temp_target(-5, 110) == 0 and mod.temp_target(215.7, 300) == 215,
+          "temperature clamped and truncated")
+    check(mod.temp_target(True, 300) is None and mod.temp_target("200", 300) is None, "non-number temperature refused")
+    bad_dir = tempfile.mkdtemp(prefix="orca-bad-")
+    bad_machine = os.path.join(bad_dir, "user", "default", "machine")
+    os.makedirs(bad_machine)
+    with open(os.path.join(bad_machine, "a.json"), "w") as f:
+        json.dump({"printer_agent": mod.AGENT_ID, "print_host": "http://[bad"}, f)
+    with open(os.path.join(bad_machine, "b.json"), "w") as f:
+        f.write("[" * 100000 + "]" * 100000)
+    with open(os.path.join(bad_machine, "c.json"), "w") as f:
+        json.dump({"printer_agent": mod.AGENT_ID, "print_host": "printer.example.ts.net"}, f)
+    saved_file = mod.__file__
+    mod.__file__ = os.path.join(bad_dir, "orca_plugins", "x", os.path.basename(saved_file))
+    check(mod.preset_hosts(mod.AGENT_ID) == ("printer.example.ts.net",),
+          "malformed presets skipped, hostname (e.g. Tailscale MagicDNS) accepted")
+    mod.__file__ = saved_file
     # pure helpers
     check(mod.box_name(0) == "T1A" and mod.box_name(3) == "T1D" and mod.box_name(5) == "T2B", "box_name")
     slots, boxes = mod.cfs_slots(BOX)

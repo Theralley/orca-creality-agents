@@ -39,13 +39,14 @@ and set print_host to the Hi's address (host or host:7125). Source: https://gith
 # name = "Creality Hi CFS agent"
 # description = "Send and print to a Creality Hi over Moonraker, honouring the CFS slot chosen in the send dialog."
 # author = "Theralley"
-# version = "1.0.1"
+# version = "1.0.2"
 # ///
 
 import contextlib
 import glob
 import http.client
 import json
+import math
 import os
 import re
 import sys
@@ -55,10 +56,21 @@ import time
 import urllib.parse
 import uuid
 import zipfile
+import zlib
 
 import orca
 
 pa = orca.printer_agent
+
+
+def temp_target(value, limit):
+    """Integer target temperature clamped to 0..limit, or None for a non-finite or bad value."""
+    try:
+        if isinstance(value, bool) or not math.isfinite(value):
+            return None
+        return max(0, min(int(value), limit))
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def preset_hosts(agent_id):
@@ -74,21 +86,24 @@ def preset_hosts(agent_id):
             try:
                 with open(path, encoding="utf-8") as f:
                     preset = json.load(f)
-            except (OSError, ValueError):
+                if not isinstance(preset, dict) or preset.get("printer_agent") != agent_id:
+                    continue
+                raw = str(preset.get("print_host") or "").strip()
+                if not raw:
+                    continue
+                host = urllib.parse.urlsplit(raw if "://" in raw else "http://" + raw).hostname
+            except (OSError, ValueError, RecursionError):
                 continue
-            if not isinstance(preset, dict) or preset.get("printer_agent") != agent_id:
-                continue
-            raw = str(preset.get("print_host") or "").strip()
-            if not raw:
-                continue
-            host = urllib.parse.urlsplit(raw if "://" in raw else "http://" + raw).hostname
             if host:
                 hosts.add(host)
     return tuple(sorted(hosts))
 
 AGENT_ID = "creality_hi_cfs"
+MAX_REPLY = 4 << 20      # largest Moonraker reply accepted (status JSON is a few kB)
+MAX_SLICE_INFO = 16 << 20
+NOZZLE_MAX_C, BED_MAX_C = 300, 110
 AGENT_NAME = "Creality Hi (CFS)"
-AGENT_VERSION = "1.0.1"
+AGENT_VERSION = "1.0.2"
 MOONRAKER_PORT = 7125
 MODEL_ID = "Creality-Hi"          # OrcaSlicer's vendor model id for "Creality Hi"
 DEV_NAME = "Creality Hi"
@@ -156,7 +171,9 @@ def mr_request(host, port, method, path, body=None, headers=None, timeout=10):
     try:
         conn.request(method, path, body=body, headers=headers or {})
         resp = conn.getresponse()
-        data = resp.read()
+        data = resp.read(MAX_REPLY + 1)
+        if len(data) > MAX_REPLY:
+            raise OSError(f"reply from {host}:{port} larger than {MAX_REPLY} bytes")
         try:
             return resp.status, json.loads(data)
         except ValueError:
@@ -170,7 +187,8 @@ def gcode_script(host, port, script, timeout=60):
     path = "/printer/gcode/script?" + urllib.parse.urlencode({"script": script})
     status, data = mr_request(host, port, "POST", path, timeout=timeout)
     if status != 200:
-        msg = ((data or {}).get("error") or {}).get("message") if isinstance(data, dict) else None
+        err = data.get("error") if isinstance(data, dict) else None
+        msg = err.get("message") if isinstance(err, dict) else None
         raise OSError(f"{script!r}: HTTP {status} {msg or ''}".strip())
     return data
 
@@ -266,7 +284,7 @@ def http_upload(host, port, path, member, stored_name, progress=None, cancelled=
             if resp.status not in (200, 201):
                 return f"HTTP {resp.status}: {body[:200]!r}"
             return None
-    except (OSError, KeyError, zipfile.BadZipFile, http.client.HTTPException) as exc:
+    except (OSError, KeyError, RuntimeError, NotImplementedError, zlib.error, zipfile.BadZipFile, http.client.HTTPException) as exc:
         return f"{type(exc).__name__}: {exc}"
     finally:
         conn.close()
@@ -382,8 +400,11 @@ def used_tools(path, member):
     try:
         import xml.etree.ElementTree as ET
         with zipfile.ZipFile(path) as z:
-            root = ET.fromstring(z.read("Metadata/slice_info.config"))
-    except (OSError, KeyError, zipfile.BadZipFile, ValueError, SyntaxError):
+            info = z.getinfo("Metadata/slice_info.config")
+            if info.file_size > MAX_SLICE_INFO:
+                return None
+            root = ET.fromstring(z.read(info))
+    except (OSError, KeyError, RuntimeError, NotImplementedError, zlib.error, zipfile.BadZipFile, ValueError, SyntaxError):
         return None
     for plate in root.iter("plate"):
         index = next((md.get("value") for md in plate.iter("metadata") if md.get("key") == "index"), None)
@@ -614,7 +635,7 @@ class CrealityHiAgent(pa.PrinterAgentBase):
                     log(f"connected to {host}:{port} as {dev_id}")
                 else:
                     self._push_status()
-            except (OSError, http.client.HTTPException, ValueError) as exc:
+            except Exception as exc:   # bad printer data must not kill the status thread
                 failures += 1
                 if failures in (1, 10) or failures % 60 == 0:
                     log(f"status from {host}:{port} failed ({exc})")
@@ -675,11 +696,11 @@ class CrealityHiAgent(pa.PrinterAgentBase):
             if cmd == "home":
                 gcode_script(self.host, self.port, "G28")
                 return OK
-            if cmd == "set_bed_temp" and isinstance(body.get("temp"), (int, float)):
-                gcode_script(self.host, self.port, f"M140 S{int(body['temp'])}")
+            if cmd == "set_bed_temp" and (t := temp_target(body.get("temp"), BED_MAX_C)) is not None:
+                gcode_script(self.host, self.port, f"M140 S{t}")
                 return OK
-            if cmd == "set_nozzle_temp" and isinstance(body.get("target_temp"), (int, float)):
-                gcode_script(self.host, self.port, f"M104 S{int(body['target_temp'])}")
+            if cmd == "set_nozzle_temp" and (t := temp_target(body.get("target_temp"), NOZZLE_MAX_C)) is not None:
+                gcode_script(self.host, self.port, f"M104 S{t}")
                 return OK
             return OK
         except (OSError, http.client.HTTPException) as exc:
@@ -704,7 +725,7 @@ class CrealityHiAgent(pa.PrinterAgentBase):
     def _upload(self, params, update_fn, cancel_fn):
         try:
             path, member = resolve_gcode(params)
-        except (OSError, zipfile.BadZipFile) as exc:
+        except (OSError, KeyError, RuntimeError, NotImplementedError, zlib.error, zipfile.BadZipFile) as exc:
             self._progress(update_fn, STAGE_ERROR, 0, f"Cannot read the sliced file: {exc}")
             return "", ERR_FILE_NOT_EXIST
         if not path:
@@ -762,7 +783,7 @@ class CrealityHiAgent(pa.PrinterAgentBase):
         try:
             path, member = resolve_gcode(params)
             tools = used_tools(path, member) if path else None
-        except (OSError, zipfile.BadZipFile):
+        except (OSError, KeyError, RuntimeError, NotImplementedError, zlib.error, zipfile.BadZipFile):
             tools = None
         commands, error = start_commands(mapping, tools)
         if error:
@@ -822,10 +843,10 @@ class CrealityHiAgent(pa.PrinterAgentBase):
 @orca.plugin
 class CrealityHiPlugin(orca.base):
     def register_capabilities(self):
-        KNOWN_HOSTS = preset_hosts(AGENT_ID)
         try:
+            KNOWN_HOSTS = preset_hosts(AGENT_ID)
             orca.request_permissions(
-                network_http=[f"http://{h}:{MOONRAKER_PORT}" for h in KNOWN_HOSTS] + [f"http://{h}" for h in KNOWN_HOSTS],
+                network_http=[f"http://{h}:{MOONRAKER_PORT}" for h in KNOWN_HOSTS],
                 network_socket=[str((h, MOONRAKER_PORT)) for h in KNOWN_HOSTS],
                 fs_read=[ORCA_TEMP_TREE],
                 threading=True,

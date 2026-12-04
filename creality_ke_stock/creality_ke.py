@@ -49,7 +49,7 @@ print_host = the KE's address. Source: https://github.com/Theralley/orca-crealit
 # name = "Creality KE stock-firmware agent"
 # description = "Send and print to a stock-firmware Creality Ender-3 V3 KE (HTTP :80 + WebSocket :9999) with printer agents enabled."
 # author = "Theralley"
-# version = "1.0.4"
+# version = "1.0.5"
 # ///
 
 import base64
@@ -57,6 +57,7 @@ import contextlib
 import glob
 import http.client
 import json
+import math
 import os
 import re
 import socket
@@ -67,10 +68,21 @@ import time
 import urllib.parse
 import uuid
 import zipfile
+import zlib
 
 import orca
 
 pa = orca.printer_agent
+
+
+def temp_target(value, limit):
+    """Integer target temperature clamped to 0..limit, or None for a non-finite or bad value."""
+    try:
+        if isinstance(value, bool) or not math.isfinite(value):
+            return None
+        return max(0, min(int(value), limit))
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def preset_hosts(agent_id):
@@ -86,21 +98,21 @@ def preset_hosts(agent_id):
             try:
                 with open(path, encoding="utf-8") as f:
                     preset = json.load(f)
-            except (OSError, ValueError):
+                if not isinstance(preset, dict) or preset.get("printer_agent") != agent_id:
+                    continue
+                raw = str(preset.get("print_host") or "").strip()
+                if not raw:
+                    continue
+                host = urllib.parse.urlsplit(raw if "://" in raw else "http://" + raw).hostname
+            except (OSError, ValueError, RecursionError):
                 continue
-            if not isinstance(preset, dict) or preset.get("printer_agent") != agent_id:
-                continue
-            raw = str(preset.get("print_host") or "").strip()
-            if not raw:
-                continue
-            host = urllib.parse.urlsplit(raw if "://" in raw else "http://" + raw).hostname
             if host:
                 hosts.add(host)
     return tuple(sorted(hosts))
 
 AGENT_ID = "creality_ke_stock"
 AGENT_NAME = "Creality KE (stock firmware)"
-AGENT_VERSION = "1.0.4"
+AGENT_VERSION = "1.0.5"
 WS_PORT = 9999
 # The vendor model id of OrcaSlicer's "Creality Ender-3 V3 KE" machine model. The print dialog blocks
 # ("incompatible printer") unless the device's printer_type equals the preset's model id, and a
@@ -112,6 +124,8 @@ GCODE_DIR = "/usr/data/printer_data/gcodes"   # F005 keeps G-code under /usr/dat
 PUSH_EVERY_S = 3.0        # MachineObject::HasRecentLanMessage() counts only the last 5 s
 PUSH_MIN_GAP_S = 1.0      # the KE sends deltas often while printing; do not flood the UI thread
 START_CONFIRM_S = 25.0
+NOZZLE_MAX_C, BED_MAX_C = 300, 110
+MAX_FRAME = 4 << 20      # largest WebSocket frame accepted from the printer (status JSON is a few kB)
 # External spool reported to the send dialog (see the module docstring). Kept beside this file:
 # OrcaSlicer's data folder is the one place a plugin may create and replace files without a
 # prompt (the temp dir is not: fs_readwrite on a folder covers only the folder itself).
@@ -217,6 +231,8 @@ class WS:
                     ln, i = int.from_bytes(self.buf[2:10], "big"), 10
                 elif ln >= 126:
                     ln = None
+                if ln is not None and ln > MAX_FRAME:
+                    raise OSError(f"WebSocket frame too large ({ln} bytes)")
                 if ln is not None and len(self.buf) >= i + ln:
                     op, payload = self.buf[0] & 0x0F, self.buf[i:i + ln]
                     self.buf = self.buf[i + ln:]
@@ -322,7 +338,7 @@ def http_upload(host, port, path, member, stored_name, progress=None, cancelled=
     head = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
             f"filename=\"{stored_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode()
     tail = f"\r\n--{boundary}--\r\n".encode()
-    conn = http.client.HTTPConnection(host, int(port or 80), timeout=60)
+    conn = http.client.HTTPConnection(host, _int(port, 80) or 80, timeout=60)
     try:
         with open_gcode(path, member) as (f, size):
             conn.putrequest("POST", "/upload/" + urllib.parse.quote(stored_name))
@@ -357,7 +373,7 @@ def http_upload(host, port, path, member, stored_name, progress=None, cancelled=
             if code != 200:
                 return f"printer answered {body[:200]!r}"
             return None
-    except (OSError, KeyError, zipfile.BadZipFile, http.client.HTTPException) as exc:
+    except (OSError, KeyError, RuntimeError, NotImplementedError, zlib.error, zipfile.BadZipFile, http.client.HTTPException) as exc:
         return f"{type(exc).__name__}: {exc}"
     finally:
         conn.close()
@@ -367,8 +383,8 @@ def http_upload(host, port, path, member, stored_name, progress=None, cancelled=
 
 def gcode_state(status):
     state = _int(status.get("state"), 0)
-    err = status.get("err") or {}
-    failed = bool(err.get("key"))
+    err = status.get("err")
+    failed = bool(err.get("key")) if isinstance(err, dict) else False
     if state == 1:
         return "RUNNING", 1
     if state == 5:
@@ -684,9 +700,9 @@ class CrealityKEAgent(pa.PrinterAgentBase):
                     if self.status_seen.is_set() and due:
                         self._push_status()
                         last_push, pending = now, False
-            except OSError as exc:
+            except Exception as exc:   # bad printer data must not kill the status thread
                 if gen == self.generation:
-                    log(f"status socket to {host} dropped ({exc}); reconnecting")
+                    log(f"status socket to {host} dropped ({exc!r}); reconnecting")
             finally:
                 ws.close()
                 if self.stream_ws is ws:
@@ -755,11 +771,11 @@ class CrealityKEAgent(pa.PrinterAgentBase):
             if cmd in simple:
                 ws_command(self.host, simple[cmd])
                 return OK
-            if cmd == "set_bed_temp" and isinstance(body.get("temp"), (int, float)):
-                ws_command(self.host, {"gcodeCmd": f"M140 S{int(body['temp'])}"})
+            if cmd == "set_bed_temp" and (t := temp_target(body.get("temp"), BED_MAX_C)) is not None:
+                ws_command(self.host, {"gcodeCmd": f"M140 S{t}"})
                 return OK
-            if cmd == "set_nozzle_temp" and isinstance(body.get("target_temp"), (int, float)):
-                ws_command(self.host, {"gcodeCmd": f"M104 S{int(body['target_temp'])}"})
+            if cmd == "set_nozzle_temp" and (t := temp_target(body.get("target_temp"), NOZZLE_MAX_C)) is not None:
+                ws_command(self.host, {"gcodeCmd": f"M104 S{t}"})
                 return OK
             return OK
         except OSError as exc:
@@ -800,7 +816,7 @@ class CrealityKEAgent(pa.PrinterAgentBase):
         """(stored_name, error_code). Uploads the plate G-code; never starts it."""
         try:
             path, member = resolve_gcode(params)
-        except (OSError, zipfile.BadZipFile) as exc:
+        except (OSError, KeyError, RuntimeError, NotImplementedError, zlib.error, zipfile.BadZipFile) as exc:
             log(f"cannot read the sliced file: {exc}")
             self._progress(update_fn, STAGE_ERROR, 0, f"Cannot read the sliced file: {exc}")
             return "", ERR_FILE_NOT_EXIST
@@ -883,7 +899,7 @@ class CrealityKEAgent(pa.PrinterAgentBase):
         if not self.host:
             return ERR_FAILED
         name = os.path.basename(getattr(params, "dst_file", "") or getattr(params, "filename", "") or "")
-        if not name:
+        if not name or not re.fullmatch(r"[^\x00-\x1f\x7f/\\]+\.gcode", name) or name.startswith("."):
             return ERR_FILE_NOT_EXIST
         if _int(self._snapshot().get("state"), -1) in BUSY_STATES:
             return ERR_START_FAILED
@@ -908,8 +924,8 @@ class CrealityKEAgent(pa.PrinterAgentBase):
 @orca.plugin
 class CrealityKEPlugin(orca.base):
     def register_capabilities(self):
-        KNOWN_HOSTS = preset_hosts(AGENT_ID)
         try:
+            KNOWN_HOSTS = preset_hosts(AGENT_ID)
             orca.request_permissions(
                 network_http=[f"http://{h}" for h in KNOWN_HOSTS],
                 network_socket=[str((h, p)) for h in KNOWN_HOSTS for p in (WS_PORT, 80)],
